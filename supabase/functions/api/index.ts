@@ -2,6 +2,7 @@ import { Hono } from 'https://deno.land/x/hono@v4.3.11/mod.ts'
 import { corsHeaders } from '../_shared/cors.ts'
 import { digiflazz } from '../_shared/digiflazz.ts'
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.39.3'
+import { failAndRefundWithRetry, sweepUnrefundedFailedTransactions } from './refund.ts'
 
 async function createPascaSignature(refId: string, amount: number): Promise<string> {
   const secret = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || 'default-secret';
@@ -405,16 +406,21 @@ async function handleDigiflazzWebhook(c: any) {
     const bestName = extractNameFromDigiflazz(data, undefined);
 
     if (data.status.toLowerCase() === 'gagal') {
-      const { error } = await supabase.rpc('fail_and_refund', { 
-        p_transaction_id: tx.id,
-        p_sn: finalSn,
-        p_note: data.message || 'Webhook failed'
-      })
-      if (error) {
-        console.error('Webhook fail_and_refund error:', error);
-        await supabase.from('transactions').update({ status: 'gagal', sn: finalSn, note: data.message, updated_at: new Date().toISOString() }).eq('id', tx.id);
-        await updateLog(false, 'Database update failed (fail_and_refund fallback used)');
-        return c.json({ error: 'Database update failed, fallback used' }, 500);
+      const refundRes = await failAndRefundWithRetry(
+        supabase,
+        {
+          p_transaction_id: tx.id,
+          p_sn: finalSn,
+          p_note: data.message || 'Webhook failed'
+        },
+        'webhook'
+      );
+      if (!refundRes.success) {
+        const errMsg = refundRes.error?.message || 'Unknown RPC error';
+        console.error(`[webhook] fail_and_refund failed after ${refundRes.attempts} attempts for tx=${tx.id}:`, errMsg);
+        // Do NOT mark status='gagal' without refund; leave status pending so subsequent check/sweep can retry refund
+        await updateLog(false, `fail_and_refund RPC failed (kept status=${tx.status}): ${errMsg}`);
+        return c.json({ error: 'Refund RPC failed, transaction kept pending for retry', details: errMsg }, 500);
       }
     } else {
       const updatePayload: any = {
@@ -692,6 +698,14 @@ app.post('/check-stale-pending', async (c) => {
 
   try {
     const supabaseService = getSupabaseService()
+
+    // Safety sweep: rescue any transactions stuck at status='gagal' with is_refunded=false/null
+    const sweepResult = await sweepUnrefundedFailedTransactions(supabaseService);
+    if (sweepResult.found > 0) {
+      console.log(
+        `[check-stale-pending] Safety sweep completed: found=${sweepResult.found}, refunded=${sweepResult.refunded}, failed=${sweepResult.failed}`
+      );
+    }
     
     // Fetch pending transactions older than 15 minutes
     const fifteenMinsAgo = new Date(Date.now() - 15 * 60000).toISOString()
@@ -704,6 +718,7 @@ app.post('/check-stale-pending', async (c) => {
     if (fetchErr || !pendingTrx) return c.json({ error: 'Fetch failed' }, 500)
     
     let checkedCount = 0;
+    const pendingRefundErrors: Array<{ transactionId: string; message: string }> = [];
     for (const trx of pendingTrx) {
       // Skip transactions without ref_id (e.g. offline/counter transactions)
       if (!trx.ref_id) continue;
@@ -737,16 +752,36 @@ app.post('/check-stale-pending', async (c) => {
         }
         await supabaseService.from('transactions').update(updateData).eq('id', trx.id)
       } else if (dfStatus === 'gagal') {
-        await supabaseService.rpc('fail_and_refund', { 
-          p_transaction_id: trx.id,
-          p_sn: response.sn || trx.sn || null,
-          p_note: response.message || 'Auto-check failed'
-        })
+        const refundRes = await failAndRefundWithRetry(
+          supabaseService,
+          {
+            p_transaction_id: trx.id,
+            p_sn: response.sn || trx.sn || null,
+            p_note: response.message || 'Auto-check failed'
+          },
+          'check-stale-pending'
+        );
+        if (!refundRes.success) {
+          const errMsg = refundRes.error?.message || 'Unknown RPC error';
+          console.error(`[check-stale-pending] fail_and_refund failed for trx=${trx.id}:`, errMsg);
+          pendingRefundErrors.push({ transactionId: trx.id, message: errMsg });
+          continue;
+        }
       }
       checkedCount++;
     }
     
-    return c.json({ success: true, message: `Checked ${checkedCount} stale transactions` })
+    const hasRefundErrors = sweepResult.failed > 0 || pendingRefundErrors.length > 0;
+    return c.json(
+      {
+        success: !hasRefundErrors,
+        message: `Checked ${checkedCount} stale transactions; swept ${sweepResult.refunded}/${sweepResult.found} unrefunded failed transactions`,
+        checkedCount,
+        sweep: sweepResult,
+        pendingRefundErrors
+      },
+      hasRefundErrors ? 500 : 200
+    )
   } catch (err: any) {
     console.error('Check stale error:', err)
     return c.json({ error: 'Internal error' }, 500)
@@ -1102,16 +1137,26 @@ app.post('/mobile/transaction/purchase', async (c) => {
       }
       
       if (dbStatus === 'gagal') {
-        // Idempotent refund via atomic fail_and_refund RPC
-        const { error: refundError } = await supabaseService.rpc('fail_and_refund', { 
-          p_transaction_id: transactionId,
-          p_sn: finalSn,
-          p_note: response.message || 'Digiflazz call failed'
-        })
-        if (refundError) {
-          console.error('Failed to refund transaction:', refundError);
-          // Force update status directly as fallback if RPC fails
-          await supabaseService.from('transactions').update({ status: 'gagal', note: response.message, updated_at: new Date().toISOString() }).eq('id', transactionId);
+        // Idempotent refund via atomic fail_and_refund RPC with retries
+        const refundRes = await failAndRefundWithRetry(
+          supabaseService,
+          {
+            p_transaction_id: transactionId,
+            p_sn: finalSn,
+            p_note: response.message || 'Digiflazz call failed'
+          },
+          'mobile/purchase'
+        );
+        if (!refundRes.success) {
+          const errMsg = refundRes.error?.message || 'Unknown RPC error';
+          console.error(`[mobile/purchase] fail_and_refund failed after ${refundRes.attempts} attempts for trx=${transactionId}:`, errMsg);
+          // Do NOT force status='gagal' without refund; keep pending so next check/sweep retries refund
+          return c.json({
+            success: false,
+            error: `Transaksi gagal (${response.message}), tetapi refund RPC gagal sementara (${errMsg}). Status tetap pending untuk pengecekan ulang.`,
+            status: 'pending',
+            ref_id: refId
+          }, 500);
         }
         return c.json({ success: false, error: `Transaction failed: ${response.message}`, status: dbStatus, ref_id: refId })
       } else {
@@ -1129,13 +1174,24 @@ app.post('/mobile/transaction/purchase', async (c) => {
         // Jika error bukan karena timeout, kemungkinan besar masalah Proxy / Jaringan.
         // Transaksi tidak pernah sampai ke Digiflazz. Batalkan dan refund otomatis!
         const supabaseService = createClient(Deno.env.get('SUPABASE_URL') || '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '');
-        const { error: refundError } = await supabaseService.rpc('fail_and_refund', { 
-          p_transaction_id: transactionId,
-          p_note: 'DigiFlazz Network/Proxy Error'
-        })
-        if (refundError) {
-          console.error('Failed to refund transaction on proxy error:', refundError);
-          await supabaseService.from('transactions').update({ status: 'gagal', note: 'DigiFlazz Network/Proxy Error', updated_at: new Date().toISOString() }).eq('id', transactionId);
+        const refundRes = await failAndRefundWithRetry(
+          supabaseService,
+          {
+            p_transaction_id: transactionId,
+            p_note: 'DigiFlazz Network/Proxy Error'
+          },
+          'mobile/purchase/proxy-error'
+        );
+        if (!refundRes.success) {
+          const rpcErrMsg = refundRes.error?.message || 'Unknown RPC error';
+          console.error(`[mobile/purchase/proxy-error] fail_and_refund failed after ${refundRes.attempts} attempts for trx=${transactionId}:`, rpcErrMsg);
+          // Do NOT mark status='gagal' without refund; keep pending so next check/sweep retries refund
+          return c.json({
+            success: false,
+            error: `Gagal diproses (${errMsg}), refund RPC gagal sementara (${rpcErrMsg}). Transaksi tetap pending untuk pengecekan ulang.`,
+            status: 'pending',
+            ref_id: refId
+          }, 500);
         }
         
         return c.json({ 
@@ -1207,14 +1263,22 @@ app.post('/mobile/transaction/check-status', async (c) => {
       }
       const { error: updErr } = await supabaseService.from('transactions').update(updateData).eq('id', trx.id)
       if (updErr) throw new Error(`DB update failed: ${updErr.message}`)
-    } else if (dfStatus === 'gagal' && trx.status !== 'gagal') {
-      // Atomic refund via fail_and_refund RPC
-      const { error: rpcErr } = await supabaseService.rpc('fail_and_refund', { 
-        p_transaction_id: trx.id,
-        p_sn: dfData.sn || trx.sn || null,
-        p_note: dfData.message || 'Manual check status failed'
-      })
-      if (rpcErr) throw new Error(`Refund rpc failed: ${rpcErr.message}`)
+    } else if (dfStatus === 'gagal' && (trx.status !== 'gagal' || !trx.is_refunded)) {
+      // Atomic refund via fail_and_refund RPC with retries
+      const refundRes = await failAndRefundWithRetry(
+        supabaseService,
+        {
+          p_transaction_id: trx.id,
+          p_sn: dfData.sn || trx.sn || null,
+          p_note: dfData.message || 'Manual check status failed'
+        },
+        'mobile/check-status'
+      );
+      if (!refundRes.success) {
+        const errMsg = refundRes.error?.message || 'Unknown RPC error';
+        console.error(`[mobile/check-status] fail_and_refund failed after ${refundRes.attempts} attempts for trx=${trx.id}:`, errMsg);
+        throw new Error(`Refund rpc failed: ${errMsg}`);
+      }
     }
 
     return c.json({ success: true, status: dfStatus, sn: dfData.sn })
@@ -1257,7 +1321,7 @@ app.post('/admin-action', async (c) => {
         return c.json({ error: 'Forbidden: transaction belongs to another mitra' }, 403)
       }
       
-      if (trx.status !== 'pending') {
+      if (trx.status !== 'pending' && !(trx.status === 'gagal' && !trx.is_refunded)) {
         return c.json({ success: true, message: 'Transaction is no longer pending', status: trx.status })
       }
 
@@ -1272,18 +1336,28 @@ app.post('/admin-action', async (c) => {
       } else {
         response = await digiflazz.createTransaction(trx.sku_code, trx.customer_no, trx.ref_id);
       }
-      if (response.status === 'Gagal') {
-        const { error: refundError } = await supabaseService.rpc('fail_and_refund', { 
-          p_transaction_id: transaction_id,
-          p_sn: response.sn || trx.sn || null,
-          p_note: response.message || 'Admin manual check status failed'
-        })
-        if (refundError) {
-          console.error('Failed to refund transaction in check-status:', refundError);
-          await supabaseService.from('transactions').update({ status: 'gagal', note: response.message, updated_at: new Date().toISOString() }).eq('id', transaction_id);
+      if ((response.status || '').toLowerCase() === 'gagal') {
+        const refundRes = await failAndRefundWithRetry(
+          supabaseService,
+          {
+            p_transaction_id: transaction_id,
+            p_sn: response.sn || trx.sn || null,
+            p_note: response.message || 'Admin manual check status failed'
+          },
+          'admin-action/check_transaction_status'
+        );
+        if (!refundRes.success) {
+          const errMsg = refundRes.error?.message || 'Unknown RPC error';
+          console.error(`[admin-action] fail_and_refund failed after ${refundRes.attempts} attempts for trx=${transaction_id}:`, errMsg);
+          // Do NOT mark status='gagal' without refund; leave status pending for retry
+          return c.json({
+            success: false,
+            error: `Refund RPC failed: ${errMsg}. Status transaksi tetap ${trx.status} untuk dicoba ulang.`,
+            status: trx.status
+          }, 500);
         }
         return c.json({ success: true, status: 'gagal', message: response.message })
-      } else if (response.status === 'Sukses') {
+      } else if ((response.status || '').toLowerCase() === 'sukses') {
         const finalSn = enhanceDigiflazzSn(trx.sn, response, undefined);
         const bestName = extractNameFromDigiflazz(response, undefined);
         const updateData: any = { 
