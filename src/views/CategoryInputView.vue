@@ -6,6 +6,12 @@ import { supabase } from '@/lib/supabase'
 import { useContacts } from '@/composables/useContacts'
 import { useBarcodeScanner } from '@/composables/useBarcodeScanner'
 import { useSpeechToText } from '@/composables/useSpeechToText'
+import {
+  applyNormalizedInputEvent,
+  isPhoneNumberCategory,
+  normalizeCustomerNo,
+  validateCustomerNo
+} from '@/utils/phone'
 
 const route = useRoute()
 const router = useRouter()
@@ -59,9 +65,9 @@ onMounted(() => {
   
   // Auto-fill from favorites if query param exists
   if (route.query.phone) {
-    customerNo.value = route.query.phone as string
+    customerNo.value = normalizeCustomerNo(route.query.phone as string, categoryParam)
     // if pln, we check it
-    if (categoryParam === 'pln' && customerNo.value.replace(/\D/g, '').length >= 11) {
+    if (categoryParam === 'pln' && customerNo.value.length >= 11) {
       checkPLN(customerNo.value)
     }
   }
@@ -202,19 +208,21 @@ watch(customerNo, (newVal) => {
   }, 750)
 })
 
+const isPhoneCategory = computed(() => isPhoneNumberCategory(categoryParam))
+
+const onCustomerNoInput = (event: Event) => {
+  customerNo.value = applyNormalizedInputEvent(event, isPhoneCategory.value)
+}
+
 const validatePhone = (phone: string, category: string): string | null => {
-  phone = phone.trim().replace(/\D/g, '')
-  if (!phone) return 'Silakan isi Nomor Handphone atau ID Pelanggan terlebih dahulu!'
-  if (['pulsa', 'data', 'telpon'].includes(category)) {
-    if (phone.startsWith('62')) phone = '0' + phone.slice(2)
-    if (phone.length < 10 || phone.length > 13) return 'Nomor HP harus 10-13 digit'
-    if (!phone.startsWith('08')) return 'Nomor HP harus diawali 08'
-  }
-  return null
+  return validateCustomerNo(phone, category, 'Silakan isi Nomor Handphone atau ID Pelanggan terlebih dahulu!')
 }
 
 const selectProduct = (sku: string) => {
-  const phoneErr = validatePhone(customerNo.value, categoryParam)
+  const normalizedNo = normalizeCustomerNo(customerNo.value, categoryParam)
+  customerNo.value = normalizedNo
+
+  const phoneErr = validatePhone(normalizedNo, categoryParam)
   if (phoneErr) {
     showAlert(phoneErr)
     return
@@ -222,30 +230,30 @@ const selectProduct = (sku: string) => {
 
   // Store customerNo in sessionStorage or pass via query params
   if (categoryParam === 'pln' && isPlnNameValid.value) {
-    router.push(`/transaction/${sku}?phone=${customerNo.value}&name=${encodeURIComponent(plnName.value)}`)
+    router.push(`/transaction/${sku}?phone=${normalizedNo}&name=${encodeURIComponent(plnName.value)}`)
   } else {
-    router.push(`/transaction/${sku}?phone=${customerNo.value}`)
+    router.push(`/transaction/${sku}?phone=${normalizedNo}`)
   }
 }
 
 const pickContact = async () => {
   const result = await pickNativeContact()
   if (result) {
-    customerNo.value = result
+    customerNo.value = normalizeCustomerNo(result, categoryParam)
   }
 }
 
 const doBarcode = async () => {
   const result = await scanBarcode()
   if (result) {
-    customerNo.value = result.replace(/[^0-9]/g, '') // typically numbers only for pln/phone
+    customerNo.value = normalizeCustomerNo(result, categoryParam)
   }
 }
 
 const doSpeech = async () => {
   const result = await startListening()
   if (result) {
-    customerNo.value = result
+    customerNo.value = normalizeCustomerNo(result, categoryParam)
   }
 }
 
@@ -280,7 +288,8 @@ const doSpeech = async () => {
         
         <div class="relative">
           <input 
-            v-model="customerNo" 
+            :value="customerNo" 
+            @input="onCustomerNoInput"
             type="text" 
             inputmode="numeric"
             class="input-field text-lg font-bold tracking-wider py-2.5 px-3 w-full bg-neutral-50 rounded-xl border border-neutral-200 focus:bg-white focus:border-primary-500 transition-colors" 

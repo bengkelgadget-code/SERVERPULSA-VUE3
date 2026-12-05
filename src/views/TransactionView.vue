@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useProductsStore } from '@/stores/products'
 import { supabase } from '@/lib/supabase'
 import { useAuthStore } from '@/stores/auth'
+import { normalizeCustomerNo, validateCustomerNo } from '@/utils/phone'
 
 const route = useRoute()
 const router = useRouter()
@@ -54,6 +55,9 @@ const totalPrice = computed(() => {
 onMounted(async () => {
   if (productsStore.products.length === 0) {
     await productsStore.fetchProducts()
+  }
+  if (customerNo.value) {
+    customerNo.value = normalizeCustomerNo(customerNo.value, product.value?.category)
   }
   
   // If PLN name wasn't passed via query, we might need to fetch it here
@@ -130,19 +134,13 @@ const inquiryPasca = async () => {
 
 // Phone number validation
 const validatePhone = (phone: string, category: string): string | null => {
-  phone = phone.trim().replace(/\D/g, '')
-  if (!phone) return 'Nomor tujuan wajib diisi'
-  if (category === 'pulsa' || category === 'data' || category === 'telpon') {
-    if (phone.startsWith('62')) phone = '0' + phone.slice(2)
-    if (phone.length < 10 || phone.length > 13) return 'Nomor HP harus 10-13 digit'
-    if (!phone.startsWith('08')) return 'Nomor HP harus diawali 08'
-  }
-  return null
+  return validateCustomerNo(phone, category, 'Nomor tujuan wajib diisi')
 }
 
 const buyProduct = async () => {
   if (isSubmitting.value) return
   
+  customerNo.value = normalizeCustomerNo(customerNo.value, product.value?.category)
   const phoneErr = validatePhone(customerNo.value, product.value?.category || '')
   if (phoneErr) {
     errorMsg.value = phoneErr

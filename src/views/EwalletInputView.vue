@@ -6,6 +6,11 @@ import { supabase } from '@/lib/supabase'
 import { useContacts } from '@/composables/useContacts'
 import { useBarcodeScanner } from '@/composables/useBarcodeScanner'
 import { useSpeechToText } from '@/composables/useSpeechToText'
+import {
+  applyNormalizedInputEvent,
+  normalizeCustomerNo,
+  validateCustomerNo
+} from '@/utils/phone'
 
 const route = useRoute()
 const router = useRouter()
@@ -38,10 +43,10 @@ watch(customerNo, async (newVal) => {
   showCheckButton.value = false
   clearTimeout(checkTimeout)
 
-  if (newVal.length >= 10) {
+  const cleanNo = normalizeCustomerNo(newVal, 'ewallet')
+  if (cleanNo.length >= 10) {
     // Cek diam-diam ke database lokal
     try {
-      const cleanNo = newVal.replace(/[^0-9]/g, '')
       const { data } = await supabase
         .from('ewallet_names')
         .select('customer_name')
@@ -81,7 +86,7 @@ const checkEwallet = async () => {
         'Authorization': `Bearer ${session?.access_token}`
       },
       body: JSON.stringify({ 
-        customer_no: customerNo.value, 
+        customer_no: normalizeCustomerNo(customerNo.value, 'ewallet'), 
         provider: selectedProvider.value,
         sku_code: skuToSend 
       })
@@ -125,7 +130,7 @@ onMounted(() => {
   }
   
   if (route.query.phone) {
-    customerNo.value = route.query.phone as string
+    customerNo.value = normalizeCustomerNo(route.query.phone as string, 'ewallet')
   }
 })
 
@@ -143,22 +148,24 @@ const filteredProducts = computed(() => {
   return result
 })
 
+const onCustomerNoInput = (event: Event) => {
+  customerNo.value = applyNormalizedInputEvent(event, true)
+}
+
 const validatePhone = (phone: string): string | null => {
-  phone = phone.trim().replace(/\D/g, '')
-  if (!phone) return 'Silakan isi Nomor Handphone terlebih dahulu!'
-  if (phone.startsWith('62')) phone = '0' + phone.slice(2)
-  if (phone.length < 10 || phone.length > 13) return 'Nomor HP harus 10-13 digit'
-  if (!phone.startsWith('08')) return 'Nomor HP harus diawali 08'
-  return null
+  return validateCustomerNo(phone, 'ewallet', 'Silakan isi Nomor Handphone terlebih dahulu!')
 }
 
 const selectProduct = (sku: string) => {
-  const phoneErr = validatePhone(customerNo.value)
+  const normalizedNo = normalizeCustomerNo(customerNo.value, 'ewallet')
+  customerNo.value = normalizedNo
+
+  const phoneErr = validatePhone(normalizedNo)
   if (phoneErr) {
     showAlert(phoneErr)
     return
   }
-  let url = `/transaction/${sku}?phone=${customerNo.value}`
+  let url = `/transaction/${sku}?phone=${normalizedNo}`
   if (ewalletName.value) {
     url += `&name=${encodeURIComponent(ewalletName.value)}`
   }
@@ -168,21 +175,21 @@ const selectProduct = (sku: string) => {
 const pickContact = async () => {
   const result = await pickNativeContact()
   if (result) {
-    customerNo.value = result
+    customerNo.value = normalizeCustomerNo(result, 'ewallet')
   }
 }
 
 const doBarcode = async () => {
   const result = await scanBarcode()
   if (result) {
-    customerNo.value = result.replace(/[^0-9]/g, '')
+    customerNo.value = normalizeCustomerNo(result, 'ewallet')
   }
 }
 
 const doSpeech = async () => {
   const result = await startListening()
   if (result) {
-    customerNo.value = result
+    customerNo.value = normalizeCustomerNo(result, 'ewallet')
   }
 }
 </script>
@@ -207,7 +214,8 @@ const doSpeech = async () => {
           <label class="block text-sm font-bold text-neutral-800 mb-2">Nomor Tujuan / HP</label>
           <div class="relative flex items-center">
             <input 
-              v-model="customerNo"
+              :value="customerNo"
+              @input="onCustomerNoInput"
               type="tel" 
               pattern="[0-9]*"
               inputmode="numeric"
