@@ -1596,7 +1596,6 @@ app.post('/admin-action', async (c) => {
           user_id: user.id, // the superadmin's id
           mitra_id: mitra_id,
           amount: amount,
-          total_amount: amount,
           status: 'success',
           notes: resolvedNotes,
           payment_method: 'Superadmin Transfer'
