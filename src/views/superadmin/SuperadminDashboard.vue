@@ -5,9 +5,19 @@ import { Users, ArrowLeftRight, CreditCard, Package } from 'lucide-vue-next'
 
 const digiflazzBalance = ref<number | null>(null)
 const totalSaldoMitra = ref<number | null>(null)
+const ownerMitraSaldo = ref<number>(0)
+const otherMitraSaldo = ref<number>(0)
 const totalProfit = ref<number | null>(null)
 const proxyStatus = ref<'loading' | 'healthy' | 'down'>('loading')
 const proxyMessage = ref('')
+
+const formatCurrency = (value: number | null | undefined) => {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0
+  }).format(Number(value ?? 0))
+}
 
 const stats = ref([
   { name: 'Total Users', value: 0, icon: Users, color: 'text-blue-600', bg: 'bg-blue-100' },
@@ -84,38 +94,41 @@ const fetchStats = async () => {
     stats.value[2].value = depositsCount || 0
     stats.value[3].value = productsCount || 0
     
-    // Fetch Total Saldo Mitra
+    // Fetch Total Saldo Mitra (saldo asli dari database tanpa cap)
     const { data: mitrasData } = await supabase
       .from('mitras')
-      .select('saldo')
-    
-    let rawTotalSaldoMitra = mitrasData?.reduce((acc, mitra) => acc + (Number(mitra.saldo) || 0), 0) || 0
+      .select('id, nama_mitra, saldo')
 
-    // Fetch Digiflazz Balance first
-    let currentDigiflazzBalance = 0
+    const rawTotalSaldoMitra = (mitrasData || []).reduce((acc, mitra) => acc + (Number(mitra.saldo) || 0), 0)
+    const bengkelSaldo = (mitrasData || [])
+      .filter((mitra) => (mitra.nama_mitra || '').trim().toUpperCase() === 'BENGKEL GADGET')
+      .reduce((acc, mitra) => acc + (Number(mitra.saldo) || 0), 0)
+
+    ownerMitraSaldo.value = bengkelSaldo
+    otherMitraSaldo.value = rawTotalSaldoMitra - bengkelSaldo
+
+    // Fetch Digiflazz Balance
+    let currentDigiflazzBalance: number | null = digiflazzBalance.value
     const { data: { session } } = await supabase.auth.getSession()
     if (session) {
       const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/api/admin/digiflazz-balance`, {
         headers: { Authorization: `Bearer ${session.access_token}` }
       })
-      const data = await res.json()
-      if (data.success) {
-        digiflazzBalance.value = data.balance
-        currentDigiflazzBalance = data.balance
+      if (res.ok) {
+        const data = await res.json()
+        if (data.success && typeof data.balance === 'number') {
+          digiflazzBalance.value = data.balance
+          currentDigiflazzBalance = data.balance
+        }
       }
     }
 
-    // JADIKAN SALDO DIGIFLAZZ SEBAGAI RUJUKAN TOTAL SALDO DI APLIKASI
-    // Jika total kewajiban mitra ternyata lebih besar dari uang riil di Digiflazz (defisit),
-    // maka total saldo mitra dikunci maksimal sebesar saldo Digiflazz agar sistem tidak bocor.
-    if (rawTotalSaldoMitra > currentDigiflazzBalance && currentDigiflazzBalance > 0) {
-      totalSaldoMitra.value = currentDigiflazzBalance
-    } else {
-      totalSaldoMitra.value = rawTotalSaldoMitra
-    }
+    totalSaldoMitra.value = rawTotalSaldoMitra
 
-    // Uang Superadmin = Saldo di Digiflazz - Kewajiban (Total Saldo Mitra)
-    totalProfit.value = currentDigiflazzBalance - (totalSaldoMitra.value || 0)
+    // Uang Superadmin = Saldo di Digiflazz - Kewajiban (Total Saldo Mitra asli, boleh negatif jika defisit)
+    totalProfit.value = currentDigiflazzBalance !== null
+      ? currentDigiflazzBalance - rawTotalSaldoMitra
+      : null
 
   } catch (error) {
     console.error('Error fetching stats:', error)
@@ -145,14 +158,11 @@ const setupRealtime = () => {
     })
     .on('broadcast', { event: 'digiflazz_update' }, (payload) => {
       if (payload.payload && payload.payload.balance !== undefined) {
-        digiflazzBalance.value = payload.payload.balance
-        
-        let rawTotal = totalSaldoMitra.value || 0
-        if (rawTotal > payload.payload.balance && payload.payload.balance > 0) {
-          totalSaldoMitra.value = payload.payload.balance
+        const nextBalance = Number(payload.payload.balance)
+        digiflazzBalance.value = nextBalance
+        if (totalSaldoMitra.value !== null) {
+          totalProfit.value = nextBalance - totalSaldoMitra.value
         }
-        
-        totalProfit.value = payload.payload.balance - (totalSaldoMitra.value || 0)
       }
       debouncedFetchStats()
     })
@@ -228,20 +238,32 @@ onUnmounted(() => {
           <span class="text-[10px] bg-white/20 px-2 py-0.5 rounded-md">Kewajiban SAAS</span>
         </div>
         <div class="text-3xl font-extrabold tracking-tight">
-          <span v-if="totalSaldoMitra !== null">{{ new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(totalSaldoMitra) }}</span>
+          <span v-if="totalSaldoMitra !== null">{{ formatCurrency(totalSaldoMitra) }}</span>
           <span v-else class="animate-pulse">Loading...</span>
+        </div>
+        <div v-if="totalSaldoMitra !== null" class="mt-2 text-xs font-medium bg-black/15 rounded-lg px-2.5 py-1.5 leading-snug">
+          Total Saldo Mitra {{ formatCurrency(totalSaldoMitra) }} (di antaranya: akun owner BENGKEL GADGET {{ formatCurrency(ownerMitraSaldo) }}; mitra lain {{ formatCurrency(otherMitraSaldo) }})
         </div>
       </div>
       
-      <!-- Total Profit -->
-      <div class="bg-gradient-to-r from-[#10b981] to-[#059669] rounded-2xl p-6 text-white shadow-md shadow-green-200">
+      <!-- Total Profit / Defisit -->
+      <div :class="[
+        'rounded-2xl p-6 shadow-md transition-colors',
+        totalProfit !== null && totalProfit < 0
+          ? 'bg-red-50 border-2 border-red-500 text-red-700 shadow-red-100'
+          : 'bg-gradient-to-r from-[#10b981] to-[#059669] text-white shadow-green-200'
+      ]">
         <div class="text-sm font-bold opacity-90 mb-1 tracking-wide flex justify-between items-center">
           TOTAL KEUNTUNGAN
-          <span class="text-[10px] bg-white/20 px-2 py-0.5 rounded-md">Uang Superadmin</span>
+          <span v-if="totalProfit !== null && totalProfit < 0" class="text-[10px] bg-red-600 text-white px-2 py-0.5 rounded-md font-bold uppercase">Defisit</span>
+          <span v-else class="text-[10px] bg-white/20 px-2 py-0.5 rounded-md">Uang Superadmin</span>
         </div>
-        <div class="text-3xl font-extrabold tracking-tight">
-          <span v-if="totalProfit !== null">{{ new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(totalProfit) }}</span>
+        <div :class="['text-3xl font-extrabold tracking-tight', totalProfit !== null && totalProfit < 0 ? 'text-red-600' : '']">
+          <span v-if="totalProfit !== null">{{ formatCurrency(totalProfit) }}</span>
           <span v-else class="animate-pulse">Loading...</span>
+        </div>
+        <div v-if="totalProfit !== null && totalProfit < 0" class="mt-2 text-xs font-semibold bg-white border border-red-200 text-red-700 rounded-lg px-2.5 py-1.5">
+          Kekurangan top-up Digiflazz: {{ formatCurrency(Math.abs(totalProfit)) }}
         </div>
       </div>
     </div>

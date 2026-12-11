@@ -13,7 +13,7 @@ const activeTab = ref<'mitra'|'user'>('mitra')
 // Filters
 const searchQuery = ref('')
 const roleFilter = ref('')
-const superadminBalance = ref<number>(0)
+const superadminBalance = ref<number | null>(null)
 
 // Modals state for Mitra
 const showMitraModal = ref(false)
@@ -49,25 +49,12 @@ const fetchData = async () => {
       const balanceRes = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/api/admin/digiflazz-balance`, {
         headers: { 'Authorization': `Bearer ${sessionRes.data.session.access_token}` }
       })
-        if (balanceRes.ok) {
-          const balData = await balanceRes.json()
-          const digiflazzBalance = balData.balance || 0
-          
-          let rawTotal = (mitras.value || []).reduce((sum, m) => sum + Number(m.saldo || 0), 0)
-          
-          // JADIKAN SALDO DIGIFLAZZ SEBAGAI RUJUKAN TOTAL SALDO
-          if (rawTotal > digiflazzBalance && digiflazzBalance > 0 && mitras.value.length > 0) {
-            const deficit = rawTotal - digiflazzBalance
-            // Cari mitra dengan saldo terbesar (biasanya akun milik Superadmin sendiri)
-            const largestMitra = mitras.value.reduce((prev, current) => (Number(prev.saldo || 0) > Number(current.saldo || 0)) ? prev : current)
-            if (largestMitra && Number(largestMitra.saldo || 0) >= deficit) {
-               largestMitra.saldo = Number(largestMitra.saldo || 0) - deficit
-            }
-            rawTotal = digiflazzBalance
-          }
-          
-          superadminBalance.value = digiflazzBalance - rawTotal
-        }
+      if (balanceRes.ok) {
+        const balData = await balanceRes.json()
+        const digiflazzBalance = Number(balData.balance ?? 0)
+        const rawTotal = (mitras.value || []).reduce((sum, m) => sum + Number(m.saldo || 0), 0)
+        superadminBalance.value = digiflazzBalance - rawTotal
+      }
     }
   } catch (err) {
     console.error('Error fetching data:', err)
@@ -113,8 +100,8 @@ const filteredUsers = computed(() => {
   })
 })
 
-const formatCurrency = (value: number) => {
-  return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value || 0)
+const formatCurrency = (value: number | null | undefined) => {
+  return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(Number(value ?? 0))
 }
 
 // =================== MITRA ACTIONS ===================
@@ -293,9 +280,18 @@ const handleDeleteUser = async (user: any) => {
     <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
       <div>
         <h2 class="text-3xl font-bold text-gray-800">Manajemen SAAS</h2>
-        <div class="mt-2 inline-flex items-center gap-2 px-3 py-1.5 bg-blue-50 text-blue-700 rounded-lg text-sm font-semibold border border-blue-100">
+        <div :class="[
+          'mt-2 inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg text-sm font-semibold border',
+          superadminBalance !== null && superadminBalance < 0
+            ? 'bg-red-50 text-red-700 border-red-200'
+            : 'bg-blue-50 text-blue-700 border-blue-100'
+        ]">
           <span>Saldo Superadmin:</span>
-          <span class="font-bold font-mono">{{ formatCurrency(superadminBalance) }}</span>
+          <span class="font-bold font-mono">{{ superadminBalance === null ? 'Memuat...' : formatCurrency(superadminBalance) }}</span>
+          <span v-if="superadminBalance !== null && superadminBalance < 0" class="px-1.5 py-0.5 text-xs font-bold bg-red-600 text-white rounded uppercase">Defisit</span>
+        </div>
+        <div v-if="superadminBalance !== null && superadminBalance < 0" class="mt-1 text-xs font-semibold text-red-600">
+          Kekurangan top-up Digiflazz: {{ formatCurrency(Math.abs(superadminBalance)) }}
         </div>
       </div>
       

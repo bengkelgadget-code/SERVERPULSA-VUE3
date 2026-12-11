@@ -1560,7 +1560,7 @@ app.post('/admin-action', async (c) => {
     if (action === 'add_balance') {
       const { mitra_id, amount, notes } = payload
       
-      if (typeof amount !== 'number' || amount === 0 || amount > 100000000 || amount < -100000000) {
+      if (typeof amount !== 'number' || !Number.isFinite(amount) || amount === 0 || amount > 100000000 || amount < -100000000) {
         return c.json({ error: 'Invalid amount' }, 400)
       }
       
@@ -1580,34 +1580,60 @@ app.post('/admin-action', async (c) => {
         .eq('id', mitra_id)
         .single()
         
-      if (fetchErr) throw fetchErr
+      if (fetchErr || !mitraData) {
+        return c.json({ success: false, error: fetchErr?.message || 'Mitra not found' }, fetchErr ? 500 : 404)
+      }
 
       const newSaldo = Number(mitraData.saldo || 0) + amount
+      const resolvedNotes = (typeof notes === 'string' && notes.trim())
+        ? notes.trim()
+        : (amount < 0 ? 'Manual balance deduction by Superadmin' : 'Manual balance adjustment by Superadmin')
+
+      // Insert deposit log FIRST so a logging failure NEVER leaves an unlogged balance mutation
+      const { data: logRow, error: logErr } = await supabaseService
+        .from('deposits')
+        .insert({
+          user_id: user.id, // the superadmin's id
+          mitra_id: mitra_id,
+          amount: amount,
+          total_amount: amount,
+          status: 'success',
+          notes: resolvedNotes,
+          payment_method: 'Superadmin Transfer'
+        })
+        .select('id')
+        .single()
+        
+      if (logErr || !logRow?.id) {
+        const errMsg = logErr?.message || 'Unknown deposit logging error'
+        console.error('Failed to log deposit transfer (mitra balance untouched):', logErr)
+        return c.json({
+          success: false,
+          error: `Gagal mencatat log transfer ke deposits: ${errMsg}. Saldo mitra tidak diubah.`
+        }, 500)
+      }
 
       const { error: updateErr } = await supabaseService
         .from('mitras')
         .update({ saldo: newSaldo })
         .eq('id', mitra_id)
 
-      if (updateErr) throw updateErr
-
-      // Log the deposit transfer (user_id = superadmin, mitra_id = target)
-      const { error: logErr } = await supabaseService
-        .from('deposits')
-        .insert({
-          user_id: user.id, // the superadmin's id
-          mitra_id: mitra_id,
-          amount: amount,
-          status: 'success',
-          notes: notes || 'Manual balance adjustment by Superadmin',
-          payment_method: 'Superadmin Transfer'
-        })
-        
-      if (logErr) {
-        console.error('Failed to log deposit:', logErr)
+      if (updateErr) {
+        console.error('Failed to update mitra balance after deposit log, rolling back deposit log:', updateErr)
+        const { error: rollbackErr } = await supabaseService
+          .from('deposits')
+          .delete()
+          .eq('id', logRow.id)
+        if (rollbackErr) {
+          console.error(`CRITICAL: Failed to delete orphan deposit log ${logRow.id}:`, rollbackErr)
+        }
+        return c.json({
+          success: false,
+          error: `Gagal memperbarui saldo mitra: ${updateErr.message}`
+        }, 500)
       }
       
-      return c.json({ success: true })
+      return c.json({ success: true, deposit_id: logRow.id, new_saldo: newSaldo })
     }
 
     return c.json({ error: 'Unknown action' }, 400)
